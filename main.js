@@ -37,7 +37,7 @@ __export(main_exports, {
   default: () => GeminiSyncPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian6 = require("obsidian");
+var import_obsidian5 = require("obsidian");
 
 // src/drive/driveClient.ts
 var DriveHttpError = class extends Error {
@@ -67,8 +67,7 @@ var _DriveClient = class {
   generateAuthUrl() {
     const scopes = [
       "https://www.googleapis.com/auth/drive.file",
-      "https://www.googleapis.com/auth/documents",
-      "https://www.googleapis.com/auth/tasks"
+      "https://www.googleapis.com/auth/documents"
     ];
     const params = new URLSearchParams({
       client_id: this.options.clientId,
@@ -631,7 +630,7 @@ var DriveClient = _DriveClient;
 DriveClient.SIMPLE_UPLOAD_LIMIT = 5 * 1024 * 1024;
 
 // src/sync/syncManager.ts
-var import_obsidian2 = require("obsidian");
+var import_obsidian = require("obsidian");
 var crypto = __toESM(require("crypto"));
 var fs = __toESM(require("fs"));
 var os = __toESM(require("os"));
@@ -797,208 +796,6 @@ function pLimit(limit) {
   return enqueue;
 }
 
-// src/drive/tasksClient.ts
-var TASKS_API_BASE = "https://tasks.googleapis.com/tasks/v1";
-var TasksClient = class {
-  constructor(driveClient) {
-    this.driveClient = driveClient;
-  }
-  /**
-   * Lists all active tasks from the default list.
-   */
-  async listActiveTasks() {
-    const params = new URLSearchParams({
-      showCompleted: "false",
-      maxResults: "100"
-    });
-    const res = await this.driveClient.authorizedFetch(`${TASKS_API_BASE}/lists/@default/tasks?${params.toString()}`);
-    if (!res.ok) {
-      const txt = await res.text();
-      throw new Error(`Failed to list tasks from Google: ${res.status} ${txt}`);
-    }
-    const data = await res.json();
-    if (!Array.isArray(data.items)) {
-      return [];
-    }
-    return data.items.map((t) => ({
-      id: t.id,
-      title: t.title || "Untitled Task",
-      notes: t.notes || "",
-      due: t.due || void 0,
-      status: t.status || "needsAction"
-    }));
-  }
-  /**
-   * Fetches a specific task by ID.
-   */
-  async getTask(taskId) {
-    const res = await this.driveClient.authorizedFetch(
-      `${TASKS_API_BASE}/lists/@default/tasks/${encodeURIComponent(taskId)}`
-    );
-    if (res.status === 404)
-      return null;
-    if (!res.ok) {
-      const txt = await res.text();
-      throw new Error(`Failed to get task ${taskId}: ${res.status} ${txt}`);
-    }
-    const t = await res.json();
-    if (!t || !t.id)
-      return null;
-    return {
-      id: t.id,
-      title: t.title || "",
-      notes: t.notes || "",
-      due: t.due || void 0,
-      status: t.status || "needsAction"
-    };
-  }
-  /**
-   * Marks a task as completed.
-   */
-  async completeTask(taskId) {
-    const res = await this.driveClient.authorizedFetch(
-      `${TASKS_API_BASE}/lists/@default/tasks/${encodeURIComponent(taskId)}`,
-      {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json; charset=UTF-8" },
-        body: JSON.stringify({ id: taskId, status: "completed" })
-      }
-    );
-    if (!res.ok) {
-      const txt = await res.text();
-      throw new Error(`Failed to complete task ${taskId}: ${res.status} ${txt}`);
-    }
-    console.log(`Gemini Sync: Task ${taskId} marked as completed.`);
-  }
-};
-
-// src/sync/projectManager.ts
-var import_obsidian = require("obsidian");
-var ProjectManager = class {
-  constructor(app, tasksClient, settings, notifier) {
-    this.app = app;
-    this.tasksClient = tasksClient;
-    this.settings = settings;
-    this.notifier = notifier;
-  }
-  updateSettings(settings) {
-    this.settings = settings;
-  }
-  async syncTasks() {
-    if (!this.settings.enableTaskSync) {
-      return;
-    }
-    try {
-      await this.checkCompletedTasks();
-      const tasks = await this.tasksClient.listActiveTasks();
-      if (tasks.length === 0) {
-        return;
-      }
-      let importedCount = 0;
-      for (const task of tasks) {
-        try {
-          const created = await this.processTask(task);
-          if (created) {
-            importedCount++;
-          }
-        } catch (taskError) {
-          console.error(`Gemini Sync: Failed to process task "${task.title}"`, taskError);
-          this.notifier.notify(`Failed to import task: ${task.title}`);
-        }
-      }
-      if (importedCount > 0) {
-        this.notifier.notify(`Gemini Sync: Imported ${importedCount} task(s) from Google Tasks.`);
-      }
-    } catch (error) {
-      console.error("Gemini Sync: Google Tasks Sync failed", error);
-      this.notifier.notify(`Google Tasks Sync failed: ${(error == null ? void 0 : error.message) || error}`);
-    }
-  }
-  async checkCompletedTasks() {
-    const folderPath = this.settings.projectsFolderPath || "";
-    const folder = this.app.vault.getAbstractFileByPath(folderPath);
-    if (!folder)
-      return;
-    const files = this.app.vault.getFiles().filter((f) => f.path.startsWith(folderPath) && f.extension === "md");
-    const limit = pLimit(5);
-    const promises = files.map((file) => limit(async () => {
-      const cache = this.app.metadataCache.getFileCache(file);
-      if (cache == null ? void 0 : cache.frontmatter) {
-        const fm = cache.frontmatter;
-        if (fm["g_task_id"]) {
-          const taskId = fm["g_task_id"];
-          const status = fm["status"] || "active";
-          const tags = Array.isArray(fm["tags"]) ? fm["tags"] : [];
-          if (status === "active") {
-            const remoteTask = await this.tasksClient.getTask(taskId);
-            if (remoteTask && remoteTask.status === "completed") {
-              if (this.settings.deleteNoteOnTaskComplete) {
-                await this.app.vault.trash(file, true);
-                console.log(`Gemini Sync: Trashed local task note "${file.name}" (Sync G->O).`);
-              } else {
-                await this.app.fileManager.processFrontMatter(file, (frontmatter) => {
-                  frontmatter["status"] = "completed";
-                });
-                console.log(`Gemini Sync: Marked local task "${file.name}" as completed (Sync G->O).`);
-              }
-            }
-          } else if (status === "completed" || tags.includes(this.settings.completionTag || "projet-fini")) {
-            const remoteTask = await this.tasksClient.getTask(taskId);
-            if (remoteTask && remoteTask.status !== "completed") {
-              await this.tasksClient.completeTask(taskId);
-              console.log(`Gemini Sync: Marked remote task for "${file.name}" as completed (Sync O->G).`);
-            }
-          }
-        }
-      }
-    }));
-    await Promise.all(promises);
-  }
-  async processTask(task) {
-    const safeTitle = task.title.trim().replace(/[\\/:*?"<>|]/g, "-");
-    const folderPath = this.settings.projectsFolderPath || "";
-    const filePath = (0, import_obsidian.normalizePath)(`${folderPath}/${safeTitle}.md`);
-    const existingFile = this.app.vault.getAbstractFileByPath(filePath);
-    if (existingFile) {
-      return false;
-    }
-    const frontmatter = this.buildFrontmatter(task);
-    const content = `${frontmatter}
-
-${task.notes || ""}`;
-    if (folderPath) {
-      const folder = this.app.vault.getAbstractFileByPath(folderPath);
-      if (!folder) {
-        await this.app.vault.createFolder(folderPath);
-      }
-    }
-    await this.app.vault.create(filePath, content);
-    console.log(`Gemini Sync: Created task note at ${filePath}`);
-    return true;
-  }
-  buildFrontmatter(task) {
-    const lines = ["---"];
-    lines.push("tags:");
-    lines.push("  - gtask");
-    const configuredTag = (this.settings.taskTag || "todo").trim();
-    if (configuredTag) {
-      const splitTags = configuredTag.split(/[\s,]+/).map((t) => t.trim().replace(/^#/, "")).filter((t) => t.length > 0 && t !== "gtask");
-      for (const t of splitTags) {
-        lines.push(`  - ${t}`);
-      }
-    }
-    lines.push(`g_task_id: ${task.id}`);
-    lines.push("status: active");
-    if (task.due) {
-      const dateOnly = task.due.split("T")[0];
-      lines.push(`due: "${dateOnly}"`);
-      lines.push(`deadline: "${dateOnly}"`);
-    }
-    lines.push("---");
-    return lines.join("\n");
-  }
-};
-
 // src/convert/canvasConverter.ts
 var CanvasConverter = class {
   constructor(app) {
@@ -1129,8 +926,6 @@ var SyncManager = class {
     this.notifier = notifier;
     this.localCache = localCache;
     this.manifestManager = new ManifestManager(driveClient);
-    const tasksClient = new TasksClient(driveClient);
-    this.projectManager = new ProjectManager(app, tasksClient, settings, notifier);
     this.canvasConverter = new CanvasConverter(app);
   }
   updateSettings(settings) {
@@ -1141,14 +936,11 @@ var SyncManager = class {
       this.manifestManager.reset();
     }
     this.settings = settings;
-    this.projectManager.updateSettings(settings);
   }
   updateDriveClient(driveClient) {
     this.driveClient = driveClient;
     this.manifestManager = new ManifestManager(driveClient);
     this.activeManifest = null;
-    const tasksClient = new TasksClient(driveClient);
-    this.projectManager = new ProjectManager(this.app, tasksClient, this.settings, this.notifier);
   }
   dispose() {
     for (const timer of this.watchTimers.values()) {
@@ -1331,7 +1123,7 @@ var SyncManager = class {
   async pushSingleFileByPath(filePath) {
     var _a, _b, _c;
     const abstract = this.app.vault.getAbstractFileByPath(filePath);
-    if (!(abstract instanceof import_obsidian2.TFile))
+    if (!(abstract instanceof import_obsidian.TFile))
       return;
     if (!this.shouldSyncPath(abstract.path, abstract.extension))
       return;
@@ -1516,7 +1308,6 @@ var SyncManager = class {
       if (!silent)
         this.notifier.notify("Gemini Sync: Starting strict mirror sync...");
       this.updateStatus("Gemini Sync: Initializing...", void 0, true);
-      await this.projectManager.syncTasks();
       await this.waitForObsidianSync();
       const rootId = await this.getVaultRoot();
       const loadRes = await this.manifestManager.loadManifest(rootId);
@@ -1933,16 +1724,16 @@ var SyncManager = class {
 };
 
 // src/notifications/obsidianNotifier.ts
-var import_obsidian3 = require("obsidian");
+var import_obsidian2 = require("obsidian");
 var ObsidianNotifier = class {
   notify(message) {
-    new import_obsidian3.Notice(message);
+    new import_obsidian2.Notice(message);
   }
 };
 
 // src/ui/setupWizard.ts
-var import_obsidian4 = require("obsidian");
-var SetupWizardModal = class extends import_obsidian4.Modal {
+var import_obsidian3 = require("obsidian");
+var SetupWizardModal = class extends import_obsidian3.Modal {
   constructor(app, plugin) {
     super(app);
     this.currentStep = 0;
@@ -1982,7 +1773,7 @@ var SetupWizardModal = class extends import_obsidian4.Modal {
     buttonContainer.style.display = "flex";
     buttonContainer.style.justifyContent = "space-between";
     if (this.currentStep > 0) {
-      new import_obsidian4.Setting(buttonContainer).addButton((btn) => btn.setButtonText("Previous").onClick(() => {
+      new import_obsidian3.Setting(buttonContainer).addButton((btn) => btn.setButtonText("Previous").onClick(() => {
         this.currentStep--;
         this.renderStep();
       }));
@@ -1990,14 +1781,14 @@ var SetupWizardModal = class extends import_obsidian4.Modal {
       buttonContainer.createDiv();
     }
     if (this.currentStep < this.steps.length - 1) {
-      new import_obsidian4.Setting(buttonContainer).addButton((btn) => btn.setButtonText("Next").setCta().onClick(() => {
+      new import_obsidian3.Setting(buttonContainer).addButton((btn) => btn.setButtonText("Next").setCta().onClick(() => {
         if (this.validateStep()) {
           this.currentStep++;
           this.renderStep();
         }
       }));
     } else {
-      new import_obsidian4.Setting(buttonContainer).addButton((btn) => btn.setButtonText("Finish").setCta().onClick(() => {
+      new import_obsidian3.Setting(buttonContainer).addButton((btn) => btn.setButtonText("Finish").setCta().onClick(() => {
         this.close();
       }));
     }
@@ -2005,7 +1796,7 @@ var SetupWizardModal = class extends import_obsidian4.Modal {
   validateStep() {
     if (this.currentStep === 3) {
       if (!this.plugin.settings.clientId || !this.plugin.settings.clientSecret) {
-        new import_obsidian4.Notice("Please enter Client ID and Client Secret.");
+        new import_obsidian3.Notice("Please enter Client ID and Client Secret.");
         return false;
       }
     }
@@ -2042,11 +1833,11 @@ var SetupWizardModal = class extends import_obsidian4.Modal {
     list.createEl("li", { text: 'Go to "APIs & Services" > "Credentials".' });
     list.createEl("li", { text: 'Create an "OAuth client ID" of type "Desktop app".' });
     list.createEl("li", { text: "Copy the credentials below:" });
-    new import_obsidian4.Setting(container).setName("Client ID").addText((text) => text.setValue(this.plugin.settings.clientId).onChange(async (value) => {
+    new import_obsidian3.Setting(container).setName("Client ID").addText((text) => text.setValue(this.plugin.settings.clientId).onChange(async (value) => {
       this.plugin.settings.clientId = value;
       await this.plugin.saveSettings();
     }));
-    new import_obsidian4.Setting(container).setName("Client Secret").addText((text) => text.setValue(this.plugin.settings.clientSecret).onChange(async (value) => {
+    new import_obsidian3.Setting(container).setName("Client Secret").addText((text) => text.setValue(this.plugin.settings.clientSecret).onChange(async (value) => {
       this.plugin.settings.clientSecret = value;
       await this.plugin.saveSettings();
     }));
@@ -2054,16 +1845,16 @@ var SetupWizardModal = class extends import_obsidian4.Modal {
   renderAuthentication(container) {
     container.createEl("h2", { text: "4. Authentication" });
     container.createEl("p", { text: "Let's connect the plugin to your Google account." });
-    new import_obsidian4.Setting(container).setName("Generate Login Link").addButton((btn) => btn.setButtonText("Generate URL").onClick(() => {
+    new import_obsidian3.Setting(container).setName("Generate Login Link").addButton((btn) => btn.setButtonText("Generate URL").onClick(() => {
       if (!this.plugin.settings.clientId || !this.plugin.settings.clientSecret) {
-        new import_obsidian4.Notice("Client ID/Secret missing!");
+        new import_obsidian3.Notice("Client ID/Secret missing!");
         return;
       }
       this.plugin.initializeDriveClient();
       const url = this.plugin.driveClient.generateAuthUrl();
       window.open(url);
     }));
-    new import_obsidian4.Setting(container).setName("Authorization Code (or URL)").setDesc(`Paste the code or the full http://127.0.0.1 URL obtained after login. (It is normal if the page says "Site can't be reached")`).addText((text) => text.setPlaceholder("Paste code or URL here").onChange(async (value) => {
+    new import_obsidian3.Setting(container).setName("Authorization Code (or URL)").setDesc(`Paste the code or the full http://127.0.0.1 URL obtained after login. (It is normal if the page says "Site can't be reached")`).addText((text) => text.setPlaceholder("Paste code or URL here").onChange(async (value) => {
       let codeToUse = value.trim();
       if (codeToUse.startsWith("http")) {
         try {
@@ -2079,11 +1870,11 @@ var SetupWizardModal = class extends import_obsidian4.Modal {
         return;
       try {
         await this.plugin.driveClient.authorize(codeToUse);
-        new import_obsidian4.Notice("Authentication successful!");
+        new import_obsidian3.Notice("Authentication successful!");
         const successMsg = container.createEl("p", { text: "\u2705 Connected successfully!", cls: "gemini-sync-success" });
         successMsg.style.color = "green";
       } catch (e) {
-        new import_obsidian4.Notice("Authentication error: " + e.message);
+        new import_obsidian3.Notice("Authentication error: " + e.message);
       }
     }));
   }
@@ -2091,7 +1882,7 @@ var SetupWizardModal = class extends import_obsidian4.Modal {
     container.createEl("h2", { text: "5. Destination Folder" });
     container.createEl("p", { text: "Where do you want to store your vault on Google Drive?" });
     container.createEl("p", { text: 'By default, the vault will be synchronized to the root of your Drive. You can specify a subfolder (e.g., "Backups/MyVault").' });
-    new import_obsidian4.Setting(container).setName("Remote Folder Path").setDesc("Leave empty for root").addText((text) => text.setPlaceholder("e.g. Obsidian/MyVault").setValue(this.plugin.settings.remoteFolderPath || "").onChange(async (value) => {
+    new import_obsidian3.Setting(container).setName("Remote Folder Path").setDesc("Leave empty for root").addText((text) => text.setPlaceholder("e.g. Obsidian/MyVault").setValue(this.plugin.settings.remoteFolderPath || "").onChange(async (value) => {
       this.plugin.settings.remoteFolderPath = value;
       await this.plugin.saveSettings();
     }));
@@ -2106,14 +1897,14 @@ var SetupWizardModal = class extends import_obsidian4.Modal {
 };
 
 // src/ui/folderSuggest.ts
-var import_obsidian5 = require("obsidian");
-var FolderSuggestModal = class extends import_obsidian5.FuzzySuggestModal {
+var import_obsidian4 = require("obsidian");
+var FolderSuggestModal = class extends import_obsidian4.FuzzySuggestModal {
   constructor(app, onChoose) {
     super(app);
     this.onChoose = onChoose;
   }
   getItems() {
-    return this.app.vault.getAllLoadedFiles().filter((file) => file instanceof import_obsidian5.TFolder);
+    return this.app.vault.getAllLoadedFiles().filter((file) => file instanceof import_obsidian4.TFolder);
   }
   getItemText(item) {
     return item.path;
@@ -2257,14 +2048,9 @@ var DEFAULT_SETTINGS = {
   syncPDFs: true,
   syncCanvas: true,
   syncInterval: 60,
-  excludedFolders: [],
-  projectsFolderPath: "Projects",
-  enableTaskSync: true,
-  deleteNoteOnTaskComplete: true,
-  completionTag: "projet-fini",
-  taskTag: "todo"
+  excludedFolders: []
 };
-var GeminiSyncPlugin = class extends import_obsidian6.Plugin {
+var GeminiSyncPlugin = class extends import_obsidian5.Plugin {
   async onload() {
     await this.loadSettings();
     const adapter = this.app.vault.adapter;
@@ -2297,9 +2083,9 @@ var GeminiSyncPlugin = class extends import_obsidian6.Plugin {
       name: "Test Authentication",
       callback: async () => {
         if (this.driveClient.isReady()) {
-          new import_obsidian6.Notice("Gemini Sync: Authenticated!");
+          new import_obsidian5.Notice("Gemini Sync: Authenticated!");
         } else {
-          new import_obsidian6.Notice("Gemini Sync: Not authenticated. Please check settings.");
+          new import_obsidian5.Notice("Gemini Sync: Not authenticated. Please check settings.");
         }
       }
     });
@@ -2316,19 +2102,19 @@ var GeminiSyncPlugin = class extends import_obsidian6.Plugin {
     this.configurePeriodicSync();
     this.app.workspace.onLayoutReady(() => {
       this.registerEvent(this.app.vault.on("modify", (file) => {
-        if (file instanceof import_obsidian6.TFile)
+        if (file instanceof import_obsidian5.TFile)
           this.syncManager.scheduleFileSync(file);
       }));
       this.registerEvent(this.app.vault.on("create", (file) => {
-        if (file instanceof import_obsidian6.TFile)
+        if (file instanceof import_obsidian5.TFile)
           this.syncManager.scheduleFileSync(file);
       }));
       this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
-        if (file instanceof import_obsidian6.TFile)
+        if (file instanceof import_obsidian5.TFile)
           void this.syncManager.handleFileRename(file, oldPath);
       }));
       this.registerEvent(this.app.vault.on("delete", (file) => {
-        if (file instanceof import_obsidian6.TFile)
+        if (file instanceof import_obsidian5.TFile)
           this.syncManager.scheduleFileDelete(file.path);
       }));
       if (this.settings.syncOnStartup) {
@@ -2405,7 +2191,16 @@ var GeminiSyncPlugin = class extends import_obsidian6.Plugin {
     }
   }
   async saveSettings() {
-    const { syncIndex: _ignored, ...cleanSettings } = this.settings;
+    const {
+      syncIndex: _ignored,
+      projectsFolderPath: _pfp,
+      enableTaskSync: _ets,
+      deleteNoteOnTaskComplete: _dnotc,
+      completionTag: _ct,
+      taskTag: _tt,
+      deleteTaskAfterSync: _dtas,
+      ...cleanSettings
+    } = this.settings;
     await this.saveData(cleanSettings);
     this.configurePeriodicSync();
     if (this.syncManager) {
@@ -2413,7 +2208,7 @@ var GeminiSyncPlugin = class extends import_obsidian6.Plugin {
     }
   }
 };
-var GeminiSyncSettingTab = class extends import_obsidian6.PluginSettingTab {
+var GeminiSyncSettingTab = class extends import_obsidian5.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
@@ -2422,76 +2217,49 @@ var GeminiSyncSettingTab = class extends import_obsidian6.PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
     containerEl.createEl("h2", { text: "Gemini Sync Settings" });
-    new import_obsidian6.Setting(containerEl).setName("Setup Wizard").setDesc("Launch the step-by-step guide to configure the plugin.").addButton((button) => button.setButtonText("Start Wizard").setCta().onClick(() => {
+    new import_obsidian5.Setting(containerEl).setName("Setup Wizard").setDesc("Launch the step-by-step guide to configure the plugin.").addButton((button) => button.setButtonText("Start Wizard").setCta().onClick(() => {
       new SetupWizardModal(this.app, this.plugin).open();
     }));
-    new import_obsidian6.Setting(containerEl).setName("Remote Folder").setDesc("Path to the folder on Google Drive (e.g. Backups/MyVault). Leave empty for root.").addText((text) => text.setPlaceholder("e.g. Obsidian/MyVault").setValue(this.plugin.settings.remoteFolderPath).onChange(async (value) => {
+    new import_obsidian5.Setting(containerEl).setName("Remote Folder").setDesc("Path to the folder on Google Drive (e.g. Backups/MyVault). Leave empty for root.").addText((text) => text.setPlaceholder("e.g. Obsidian/MyVault").setValue(this.plugin.settings.remoteFolderPath).onChange(async (value) => {
       this.plugin.settings.remoteFolderPath = value;
       await this.plugin.saveSettings();
     }));
     containerEl.createEl("h3", { text: "Synchronization Options" });
-    new import_obsidian6.Setting(containerEl).setName("Enable Incremental Watchdog (Real-time Mobile Sync)").setDesc("Automatically push only the modified note after a short debounce so Gemini Mobile stays up to date with near-zero CPU usage.").addToggle((toggle) => toggle.setValue(this.plugin.settings.enableWatchdog).onChange(async (value) => {
+    new import_obsidian5.Setting(containerEl).setName("Enable Incremental Watchdog (Real-time Mobile Sync)").setDesc("Automatically push only the modified note after a short debounce so Gemini Mobile stays up to date with near-zero CPU usage.").addToggle((toggle) => toggle.setValue(this.plugin.settings.enableWatchdog).onChange(async (value) => {
       this.plugin.settings.enableWatchdog = value;
       await this.plugin.saveSettings();
     }));
-    new import_obsidian6.Setting(containerEl).setName("Watchdog Debounce (seconds)").setDesc("Wait time after the last edit on a note before sending a single PATCH to Google Drive (default: 60s).").addText((text) => text.setPlaceholder("60").setValue(String(this.plugin.settings.watchDebounceSeconds || 60)).onChange(async (value) => {
+    new import_obsidian5.Setting(containerEl).setName("Watchdog Debounce (seconds)").setDesc("Wait time after the last edit on a note before sending a single PATCH to Google Drive (default: 60s).").addText((text) => text.setPlaceholder("60").setValue(String(this.plugin.settings.watchDebounceSeconds || 60)).onChange(async (value) => {
       const num = parseInt(value, 10);
       if (!isNaN(num) && num >= 5) {
         this.plugin.settings.watchDebounceSeconds = num;
         await this.plugin.saveSettings();
       }
     }));
-    new import_obsidian6.Setting(containerEl).setName("Sync on Startup (Low-Priority Reconciliation)").setDesc("Run a fast incremental reconciliation after Obsidian starts.").addToggle((toggle) => toggle.setValue(this.plugin.settings.syncOnStartup).onChange(async (value) => {
+    new import_obsidian5.Setting(containerEl).setName("Sync on Startup (Low-Priority Reconciliation)").setDesc("Run a fast incremental reconciliation after Obsidian starts.").addToggle((toggle) => toggle.setValue(this.plugin.settings.syncOnStartup).onChange(async (value) => {
       this.plugin.settings.syncOnStartup = value;
       await this.plugin.saveSettings();
     }));
-    new import_obsidian6.Setting(containerEl).setName("Startup Sync Delay (seconds)").setDesc("Delay before running startup reconciliation so Obsidian loads smoothly first (default: 30s).").addText((text) => text.setPlaceholder("30").setValue(String(this.plugin.settings.startupDelaySeconds || 30)).onChange(async (value) => {
+    new import_obsidian5.Setting(containerEl).setName("Startup Sync Delay (seconds)").setDesc("Delay before running startup reconciliation so Obsidian loads smoothly first (default: 30s).").addText((text) => text.setPlaceholder("30").setValue(String(this.plugin.settings.startupDelaySeconds || 30)).onChange(async (value) => {
       const num = parseInt(value, 10);
       if (!isNaN(num) && num >= 5) {
         this.plugin.settings.startupDelaySeconds = num;
         await this.plugin.saveSettings();
       }
     }));
-    new import_obsidian6.Setting(containerEl).setName("Sync Images").setDesc("Include image files in synchronization.").addToggle((toggle) => toggle.setValue(this.plugin.settings.syncImages).onChange(async (value) => {
+    new import_obsidian5.Setting(containerEl).setName("Sync Images").setDesc("Include image files in synchronization.").addToggle((toggle) => toggle.setValue(this.plugin.settings.syncImages).onChange(async (value) => {
       this.plugin.settings.syncImages = value;
       await this.plugin.saveSettings();
     }));
-    new import_obsidian6.Setting(containerEl).setName("Sync PDFs").setDesc("Include PDF files in synchronization.").addToggle((toggle) => toggle.setValue(this.plugin.settings.syncPDFs).onChange(async (value) => {
+    new import_obsidian5.Setting(containerEl).setName("Sync PDFs").setDesc("Include PDF files in synchronization.").addToggle((toggle) => toggle.setValue(this.plugin.settings.syncPDFs).onChange(async (value) => {
       this.plugin.settings.syncPDFs = value;
       await this.plugin.saveSettings();
     }));
-    new import_obsidian6.Setting(containerEl).setName("Sync Canvas").setDesc("Convert and sync .canvas files as Google Docs.").addToggle((toggle) => toggle.setValue(this.plugin.settings.syncCanvas).onChange(async (value) => {
+    new import_obsidian5.Setting(containerEl).setName("Sync Canvas").setDesc("Convert and sync .canvas files as Google Docs.").addToggle((toggle) => toggle.setValue(this.plugin.settings.syncCanvas).onChange(async (value) => {
       this.plugin.settings.syncCanvas = value;
       await this.plugin.saveSettings();
     }));
-    containerEl.createEl("h3", { text: "Google Tasks Sync Options" });
-    new import_obsidian6.Setting(containerEl).setName("Enable Task Sync").setDesc("Create notes from active Google Tasks.").addToggle((toggle) => toggle.setValue(this.plugin.settings.enableTaskSync).onChange(async (value) => {
-      this.plugin.settings.enableTaskSync = value;
-      await this.plugin.saveSettings();
-      this.display();
-    }));
-    if (this.plugin.settings.enableTaskSync) {
-      new import_obsidian6.Setting(containerEl).setName("Tasks Folder").setDesc("Folder where new Task notes will be created.").addButton((button) => button.setButtonText(this.plugin.settings.projectsFolderPath || "Select Folder").onClick(() => {
-        new FolderSuggestModal(this.app, async (folder) => {
-          this.plugin.settings.projectsFolderPath = folder.path;
-          await this.plugin.saveSettings();
-          this.display();
-        }).open();
-      }));
-      new import_obsidian6.Setting(containerEl).setName("Delete Note on Completion").setDesc("When a task is marked as Done in Google Tasks, delete the corresponding Obsidian note from the vault.").addToggle((toggle) => toggle.setValue(this.plugin.settings.deleteNoteOnTaskComplete).onChange(async (value) => {
-        this.plugin.settings.deleteNoteOnTaskComplete = value;
-        await this.plugin.saveSettings();
-      }));
-      new import_obsidian6.Setting(containerEl).setName("Task Tag").setDesc("Tag added to newly created task notes (e.g. todo). Do not include the #.").addText((text) => text.setPlaceholder("todo").setValue(this.plugin.settings.taskTag || "todo").onChange(async (value) => {
-        this.plugin.settings.taskTag = value.trim().replace(/^#/, "");
-        await this.plugin.saveSettings();
-      }));
-      new import_obsidian6.Setting(containerEl).setName("Completion Tag").setDesc("Tag that indicates a project is completed locally (e.g. projet-fini). Do not include the #.").addText((text) => text.setPlaceholder("projet-fini").setValue(this.plugin.settings.completionTag).onChange(async (value) => {
-        this.plugin.settings.completionTag = value;
-        await this.plugin.saveSettings();
-      }));
-    }
-    new import_obsidian6.Setting(containerEl).setName("Sync Interval").setDesc("Time in minutes between full reconciliation sweeps. Set to 0 to disable.").addText((text) => text.setPlaceholder("60").setValue(String(this.plugin.settings.syncInterval)).onChange(async (value) => {
+    new import_obsidian5.Setting(containerEl).setName("Sync Interval").setDesc("Time in minutes between full reconciliation sweeps. Set to 0 to disable.").addText((text) => text.setPlaceholder("60").setValue(String(this.plugin.settings.syncInterval)).onChange(async (value) => {
       const num = parseInt(value, 10);
       if (!isNaN(num) && num >= 0) {
         this.plugin.settings.syncInterval = num;
@@ -2499,14 +2267,14 @@ var GeminiSyncSettingTab = class extends import_obsidian6.PluginSettingTab {
       }
     }));
     containerEl.createEl("h3", { text: "Excluded Folders" });
-    new import_obsidian6.Setting(containerEl).setName("Manage Excluded Folders").setDesc("Folders added here will be ignored during synchronization.").addButton((button) => button.setButtonText("Add Folder").setCta().onClick(() => {
+    new import_obsidian5.Setting(containerEl).setName("Manage Excluded Folders").setDesc("Folders added here will be ignored during synchronization.").addButton((button) => button.setButtonText("Add Folder").setCta().onClick(() => {
       new FolderSuggestModal(this.app, async (folder) => {
         if (!this.plugin.settings.excludedFolders.includes(folder.path)) {
           this.plugin.settings.excludedFolders.push(folder.path);
           await this.plugin.saveSettings();
           this.display();
         } else {
-          new import_obsidian6.Notice("Folder already excluded");
+          new import_obsidian5.Notice("Folder already excluded");
         }
       }).open();
     }));
@@ -2528,7 +2296,7 @@ var GeminiSyncSettingTab = class extends import_obsidian6.PluginSettingTab {
         removeBtn.style.boxShadow = "none";
         removeBtn.style.padding = "0";
         removeBtn.style.height = "fit-content";
-        (0, import_obsidian6.setIcon)(removeBtn, "cross");
+        (0, import_obsidian5.setIcon)(removeBtn, "cross");
         removeBtn.onclick = async () => {
           this.plugin.settings.excludedFolders.splice(index, 1);
           await this.plugin.saveSettings();
@@ -2544,18 +2312,18 @@ var GeminiSyncSettingTab = class extends import_obsidian6.PluginSettingTab {
     }
     containerEl.createEl("hr");
     containerEl.createEl("h3", { text: "Manual Configuration" });
-    new import_obsidian6.Setting(containerEl).setName("Client ID").setDesc("OAuth 2.0 Client ID from Google Cloud Console").addText((text) => text.setPlaceholder("Enter your Client ID").setValue(this.plugin.settings.clientId).onChange(async (value) => {
+    new import_obsidian5.Setting(containerEl).setName("Client ID").setDesc("OAuth 2.0 Client ID from Google Cloud Console").addText((text) => text.setPlaceholder("Enter your Client ID").setValue(this.plugin.settings.clientId).onChange(async (value) => {
       this.plugin.settings.clientId = value;
       await this.plugin.saveSettings();
     }));
-    new import_obsidian6.Setting(containerEl).setName("Client Secret").setDesc("OAuth 2.0 Client Secret").addText((text) => text.setPlaceholder("Enter your Client Secret").setValue(this.plugin.settings.clientSecret).onChange(async (value) => {
+    new import_obsidian5.Setting(containerEl).setName("Client Secret").setDesc("OAuth 2.0 Client Secret").addText((text) => text.setPlaceholder("Enter your Client Secret").setValue(this.plugin.settings.clientSecret).onChange(async (value) => {
       this.plugin.settings.clientSecret = value;
       await this.plugin.saveSettings();
     }));
     containerEl.createEl("h3", { text: "Authentication" });
-    new import_obsidian6.Setting(containerEl).setName("Step 1: Generate Auth URL").setDesc("Click to open the authentication page in your browser.").addButton((button) => button.setButtonText("Generate URL").onClick(() => {
+    new import_obsidian5.Setting(containerEl).setName("Step 1: Generate Auth URL").setDesc("Click to open the authentication page in your browser.").addButton((button) => button.setButtonText("Generate URL").onClick(() => {
       if (!this.plugin.settings.clientId || !this.plugin.settings.clientSecret) {
-        new import_obsidian6.Notice("Please enter Client ID and Secret first.");
+        new import_obsidian5.Notice("Please enter Client ID and Secret first.");
         return;
       }
       this.plugin.initializeDriveClient();
@@ -2563,7 +2331,7 @@ var GeminiSyncSettingTab = class extends import_obsidian6.PluginSettingTab {
       window.open(url);
     }));
     let authCode = "";
-    new import_obsidian6.Setting(containerEl).setName("Step 2: Enter Auth Code (or URL)").setDesc("Paste the code or the full http://127.0.0.1 URL received from Google here.").addText((text) => text.setPlaceholder("Paste code or URL here").onChange(async (value) => {
+    new import_obsidian5.Setting(containerEl).setName("Step 2: Enter Auth Code (or URL)").setDesc("Paste the code or the full http://127.0.0.1 URL received from Google here.").addText((text) => text.setPlaceholder("Paste code or URL here").onChange(async (value) => {
       authCode = value.trim();
       if (authCode.startsWith("http")) {
         try {
@@ -2576,34 +2344,34 @@ var GeminiSyncSettingTab = class extends import_obsidian6.PluginSettingTab {
       }
     })).addButton((button) => button.setButtonText("Authenticate").setCta().onClick(async () => {
       if (!authCode) {
-        new import_obsidian6.Notice("Please paste the code or URL first.");
+        new import_obsidian5.Notice("Please paste the code or URL first.");
         return;
       }
       try {
         await this.plugin.driveClient.authorize(authCode);
         this.display();
       } catch (e) {
-        new import_obsidian6.Notice("Authentication failed.");
+        new import_obsidian5.Notice("Authentication failed.");
       }
     }));
     if (this.plugin.settings.refreshToken) {
       containerEl.createEl("p", { text: "\u2705 Currently authenticated", cls: "gemini-sync-success" });
-      new import_obsidian6.Setting(containerEl).setName("Disconnect").setDesc("Remove stored credentials").addButton((button) => button.setButtonText("Disconnect").setWarning().onClick(async () => {
+      new import_obsidian5.Setting(containerEl).setName("Disconnect").setDesc("Remove stored credentials").addButton((button) => button.setButtonText("Disconnect").setWarning().onClick(async () => {
         this.plugin.settings.refreshToken = "";
         await this.plugin.saveSettings();
         this.display();
-        new import_obsidian6.Notice("Disconnected.");
+        new import_obsidian5.Notice("Disconnected.");
       }));
       containerEl.createEl("hr");
       const div = containerEl.createDiv();
       div.style.display = "flex";
       div.style.justifyContent = "center";
       div.style.marginTop = "20px";
-      new import_obsidian6.Setting(div).setName("Danger Zone").setDesc("").addButton((button) => button.setButtonText("FORCE RESYNC (Delete Remote & Restart)").setWarning().onClick(async () => {
+      new import_obsidian5.Setting(div).setName("Danger Zone").setDesc("").addButton((button) => button.setButtonText("FORCE RESYNC (Delete Remote & Restart)").setWarning().onClick(async () => {
         if (confirm("Are you sure? This will DELETE the remote folder and re-upload everything. This action cannot be undone.")) {
-          new import_obsidian6.Notice("Starting Force Resync...");
+          new import_obsidian5.Notice("Starting Force Resync...");
           await this.plugin.syncManager.forceResync();
-          new import_obsidian6.Notice("Force Resync completed.");
+          new import_obsidian5.Notice("Force Resync completed.");
         }
       }));
     }

@@ -1,6 +1,6 @@
 {
     "name": "gemini-sync",
-    "version": "2.1.0",
+    "version": "2.2.0",
     "description": "Ultra-light unidirectional mirroring from Obsidian to Google Drive (Gemini compatible) with 60s incremental watchdog and zero external runtime dependencies.",
     "main": "main.js",
     "scripts": {

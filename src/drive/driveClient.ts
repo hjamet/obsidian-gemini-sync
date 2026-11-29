@@ -62,8 +62,7 @@ export class DriveClient {
     generateAuthUrl(): string {
         const scopes = [
             'https://www.googleapis.com/auth/drive.file',
-            'https://www.googleapis.com/auth/documents',
-            'https://www.googleapis.com/auth/tasks'
+            'https://www.googleapis.com/auth/documents'
         ];
         const params = new URLSearchParams({
             client_id: this.options.clientId,

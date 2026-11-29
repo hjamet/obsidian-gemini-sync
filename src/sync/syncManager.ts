@@ -8,8 +8,6 @@ import { DriveClient, DriveHttpError } from '../drive/driveClient';
 import { GeminiSyncSettings } from '../main';
 import { ManifestManager, RemoteManifest } from './remoteManifest';
 import { pLimit } from './concurrency';
-import { TasksClient } from '../drive/tasksClient';
-import { ProjectManager } from './projectManager';
 import { CanvasConverter } from '../convert/canvasConverter';
 import { LocalSyncCache } from './localCache';
 
@@ -36,7 +34,6 @@ export class SyncManager {
     isSyncing: boolean = false;
     cancelRequested: boolean = false;
     manifestManager: ManifestManager;
-    projectManager: ProjectManager;
     canvasConverter: CanvasConverter;
     localCache: LocalSyncCache;
     private rootFolderId: string | null = null;
@@ -70,9 +67,6 @@ export class SyncManager {
         this.notifier = notifier;
         this.localCache = localCache;
         this.manifestManager = new ManifestManager(driveClient);
-
-        const tasksClient = new TasksClient(driveClient);
-        this.projectManager = new ProjectManager(app, tasksClient, settings, notifier);
         this.canvasConverter = new CanvasConverter(app);
     }
 
@@ -84,15 +78,12 @@ export class SyncManager {
             this.manifestManager.reset();
         }
         this.settings = settings;
-        this.projectManager.updateSettings(settings);
     }
 
     public updateDriveClient(driveClient: DriveClient) {
         this.driveClient = driveClient;
         this.manifestManager = new ManifestManager(driveClient);
         this.activeManifest = null;
-        const tasksClient = new TasksClient(driveClient);
-        this.projectManager = new ProjectManager(this.app, tasksClient, this.settings, this.notifier);
     }
 
     public dispose(): void {
@@ -486,9 +477,6 @@ export class SyncManager {
         try {
             if (!silent) this.notifier.notify('Gemini Sync: Starting strict mirror sync...');
             this.updateStatus('Gemini Sync: Initializing...', undefined, true);
-
-            // 0. Sync Tasks from Google Tasks
-            await this.projectManager.syncTasks();
 
             // Wait for Obsidian Sync to finish if active
             await this.waitForObsidianSync();

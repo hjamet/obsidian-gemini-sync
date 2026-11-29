@@ -32,12 +32,6 @@ export interface GeminiSyncSettings {
     syncInterval: number; // in minutes
     excludedFolders: string[];
     syncIndex?: SyncIndex; // Legacy only: migrated automatically out of data.json into ~/.obsidian-gemini-sync/
-    // Project Sync Settings
-    projectsFolderPath: string;
-    enableTaskSync: boolean;
-    deleteNoteOnTaskComplete: boolean;
-    completionTag: string;
-    taskTag: string;
 }
 
 const DEFAULT_SETTINGS: GeminiSyncSettings = {
@@ -53,12 +47,7 @@ const DEFAULT_SETTINGS: GeminiSyncSettings = {
     syncPDFs: true,
     syncCanvas: true,
     syncInterval: 60,
-    excludedFolders: [],
-    projectsFolderPath: 'Projects',
-    enableTaskSync: true,
-    deleteNoteOnTaskComplete: true,
-    completionTag: 'projet-fini',
-    taskTag: 'todo'
+    excludedFolders: []
 };
 
 export default class GeminiSyncPlugin extends Plugin {
@@ -237,8 +226,17 @@ export default class GeminiSyncPlugin extends Plugin {
     }
 
     async saveSettings() {
-        // Never persist legacy syncIndex back into data.json
-        const { syncIndex: _ignored, ...cleanSettings } = this.settings;
+        // Never persist legacy syncIndex or removed Google Tasks keys back into data.json
+        const {
+            syncIndex: _ignored,
+            projectsFolderPath: _pfp,
+            enableTaskSync: _ets,
+            deleteNoteOnTaskComplete: _dnotc,
+            completionTag: _ct,
+            taskTag: _tt,
+            deleteTaskAfterSync: _dtas,
+            ...cleanSettings
+        } = this.settings as GeminiSyncSettings & Record<string, unknown>;
         await this.saveData(cleanSettings);
         this.configurePeriodicSync();
         if (this.syncManager) {
@@ -361,66 +359,6 @@ class GeminiSyncSettingTab extends PluginSettingTab {
                     this.plugin.settings.syncCanvas = value;
                     await this.plugin.saveSettings();
                 }));
-
-        containerEl.createEl('h3', { text: 'Google Tasks Sync Options' });
-
-        new Setting(containerEl)
-            .setName('Enable Task Sync')
-            .setDesc('Create notes from active Google Tasks.')
-            .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.enableTaskSync)
-                .onChange(async (value) => {
-                    this.plugin.settings.enableTaskSync = value;
-                    await this.plugin.saveSettings();
-                    this.display();
-                }));
-
-        if (this.plugin.settings.enableTaskSync) {
-            new Setting(containerEl)
-                .setName('Tasks Folder')
-                .setDesc('Folder where new Task notes will be created.')
-                .addButton(button => button
-                    .setButtonText(this.plugin.settings.projectsFolderPath || 'Select Folder')
-                    .onClick(() => {
-                        new FolderSuggestModal(this.app, async (folder) => {
-                            this.plugin.settings.projectsFolderPath = folder.path;
-                            await this.plugin.saveSettings();
-                            this.display();
-                        }).open();
-                    }));
-
-            new Setting(containerEl)
-                .setName('Delete Note on Completion')
-                .setDesc('When a task is marked as Done in Google Tasks, delete the corresponding Obsidian note from the vault.')
-                .addToggle(toggle => toggle
-                    .setValue(this.plugin.settings.deleteNoteOnTaskComplete)
-                    .onChange(async (value) => {
-                        this.plugin.settings.deleteNoteOnTaskComplete = value;
-                        await this.plugin.saveSettings();
-                    }));
-
-            new Setting(containerEl)
-                .setName('Task Tag')
-                .setDesc('Tag added to newly created task notes (e.g. todo). Do not include the #.')
-                .addText(text => text
-                    .setPlaceholder('todo')
-                    .setValue(this.plugin.settings.taskTag || 'todo')
-                    .onChange(async (value) => {
-                        this.plugin.settings.taskTag = value.trim().replace(/^#/, '');
-                        await this.plugin.saveSettings();
-                    }));
-
-            new Setting(containerEl)
-                .setName('Completion Tag')
-                .setDesc('Tag that indicates a project is completed locally (e.g. projet-fini). Do not include the #.')
-                .addText(text => text
-                    .setPlaceholder('projet-fini')
-                    .setValue(this.plugin.settings.completionTag)
-                    .onChange(async (value) => {
-                        this.plugin.settings.completionTag = value;
-                        await this.plugin.saveSettings();
-                    }));
-        }
 
         new Setting(containerEl)
             .setName('Sync Interval')
