@@ -887,6 +887,321 @@ var CanvasConverter = class {
   }
 };
 
+// src/sync/obsidianSyncGate.ts
+var _ObsidianSyncGate = class {
+  constructor(app, enabled = true) {
+    this.disposed = false;
+    this.subscribedInstance = null;
+    this.statusEventRef = null;
+    this.settledSince = null;
+    this.settleTimer = null;
+    this.safetyInterval = null;
+    this.waiters = /* @__PURE__ */ new Set();
+    this.app = app;
+    this.enabled = enabled;
+    this.boundStatusHandler = () => {
+      this.handleStatusChange();
+    };
+  }
+  setEnabled(enabled) {
+    this.enabled = enabled;
+    this.evaluateWaiters();
+  }
+  isEnabled() {
+    return this.enabled;
+  }
+  /**
+   * Attaches the native 'status-change' listener to Obsidian's core Sync instance
+   * if enabled so `settledSince` is tracked from boot with zero polling.
+   */
+  attach() {
+    if (this.disposed)
+      return;
+    this.inspect();
+  }
+  getSyncInstance() {
+    const internalPlugins = this.app.internalPlugins;
+    if (!internalPlugins || !internalPlugins.plugins)
+      return null;
+    const syncPlugin = internalPlugins.plugins["sync"];
+    if (!syncPlugin || !syncPlugin.enabled || !syncPlugin.instance)
+      return null;
+    return syncPlugin.instance;
+  }
+  ensureSubscribed(instance) {
+    if (this.disposed)
+      return;
+    if (this.subscribedInstance === instance)
+      return;
+    this.unsubscribe();
+    if (typeof instance.on === "function") {
+      this.statusEventRef = instance.on("status-change", this.boundStatusHandler);
+      this.subscribedInstance = instance;
+    }
+  }
+  unsubscribe() {
+    if (!this.subscribedInstance)
+      return;
+    const inst = this.subscribedInstance;
+    try {
+      if (this.statusEventRef && typeof inst.offref === "function") {
+        inst.offref(this.statusEventRef);
+      } else if (typeof inst.off === "function") {
+        inst.off("status-change", this.boundStatusHandler);
+      }
+    } catch (err) {
+      console.warn("Gemini Sync: Failed unsubscribing from Obsidian Sync status-change:", err);
+    }
+    this.subscribedInstance = null;
+    this.statusEventRef = null;
+  }
+  inspect() {
+    const instance = this.getSyncInstance();
+    if (!instance) {
+      this.unsubscribe();
+      if (this.settledSince === null) {
+        this.settledSince = Date.now();
+      }
+      return {
+        state: "not-enabled",
+        rawStatus: "disabled",
+        syncStatus: "",
+        initialized: false,
+        ready: false,
+        syncing: false,
+        paused: false,
+        hasError: false,
+        pendingServerFiles: 0,
+        pendingSpecialFiles: 0
+      };
+    }
+    this.ensureSubscribed(instance);
+    const rawStatus = typeof instance.getStatus === "function" ? String(instance.getStatus() || "") : "";
+    const syncStatus = typeof instance.syncStatus === "string" ? instance.syncStatus : "";
+    const initialized = typeof instance.initialized === "boolean" ? instance.initialized : rawStatus !== "uninitialized";
+    const hasVault = Boolean(instance.vaultId) || rawStatus !== "" && rawStatus !== "disconnected" && rawStatus !== "uninitialized";
+    const ready = typeof instance.ready === "boolean" ? instance.ready : true;
+    const syncing = Boolean(instance.syncing) || rawStatus === "syncing";
+    const paused = Boolean(instance.pause) || rawStatus === "paused";
+    const retryCount = instance.fileRetry && typeof instance.fileRetry === "object" ? Object.keys(instance.fileRetry).length : 0;
+    const hasError = Boolean(instance.error) || retryCount > 0 || rawStatus === "error";
+    const pendingServerFiles = Array.isArray(instance.newServerFiles) ? instance.newServerFiles.length : 0;
+    const pendingSpecialFiles = Array.isArray(instance.scanSpecialFileQueue) ? instance.scanSpecialFileQueue.length : 0;
+    let state;
+    if (!initialized || rawStatus === "uninitialized") {
+      state = "uninitialized";
+    } else if (!hasVault || rawStatus === "disconnected") {
+      state = "not-enabled";
+    } else if (paused) {
+      state = "paused";
+    } else if (hasError) {
+      state = "error";
+    } else if (!ready) {
+      state = "connecting";
+    } else if (syncing || pendingServerFiles > 0 || pendingSpecialFiles > 0 || syncStatus !== "" && syncStatus !== "Fully synced") {
+      state = "syncing";
+    } else {
+      state = "settled";
+    }
+    if (state === "settled" || state === "not-enabled") {
+      if (this.settledSince === null) {
+        this.settledSince = Date.now();
+      }
+    } else {
+      this.settledSince = null;
+    }
+    return {
+      state,
+      rawStatus,
+      syncStatus,
+      initialized,
+      ready,
+      syncing,
+      paused,
+      hasError,
+      pendingServerFiles,
+      pendingSpecialFiles
+    };
+  }
+  isSettled() {
+    if (!this.enabled)
+      return true;
+    const snap = this.inspect();
+    if (snap.state === "not-enabled")
+      return true;
+    if (snap.state !== "settled")
+      return false;
+    if (this.settledSince === null)
+      return false;
+    return Date.now() - this.settledSince >= _ObsidianSyncGate.SETTLE_QUIET_MS;
+  }
+  formatStatusLabel(snapshot) {
+    switch (snapshot.state) {
+      case "uninitialized":
+        return "Initializing";
+      case "connecting":
+        return snapshot.syncStatus ? this.truncate(snapshot.syncStatus, 48) : "Connecting to server";
+      case "syncing":
+        if (snapshot.syncStatus && snapshot.syncStatus !== "Fully synced") {
+          return this.truncate(snapshot.syncStatus, 48);
+        }
+        if (snapshot.pendingServerFiles > 0) {
+          return `${snapshot.pendingServerFiles} remote file(s) pending`;
+        }
+        return "Syncing";
+      case "paused":
+        return "Paused";
+      case "error":
+        return "Error / offline (retrying)";
+      case "settled":
+        return "Finalizing";
+      case "not-enabled":
+        return "Not enabled";
+    }
+  }
+  truncate(text, maxLen) {
+    return text.length > maxLen ? text.slice(0, maxLen - 1) + "\u2026" : text;
+  }
+  waitUntilSettled(options = {}) {
+    var _a;
+    const startedAt = Date.now();
+    const initial = this.inspect();
+    if (!this.enabled || this.isSettled()) {
+      return Promise.resolve({
+        ready: true,
+        waitedMs: 0,
+        initialState: initial.state,
+        finalState: initial.state
+      });
+    }
+    if (this.disposed || ((_a = options.isCancelled) == null ? void 0 : _a.call(options))) {
+      return Promise.resolve({
+        ready: false,
+        waitedMs: 0,
+        initialState: initial.state,
+        finalState: initial.state
+      });
+    }
+    return new Promise((resolve) => {
+      var _a2;
+      const waiter = {
+        startedAt,
+        initialState: initial.state,
+        lastReportedKey: `${initial.state}|${this.formatStatusLabel(initial)}`,
+        isCancelled: options.isCancelled,
+        onStateChange: options.onStateChange,
+        resolve
+      };
+      this.waiters.add(waiter);
+      (_a2 = options.onStateChange) == null ? void 0 : _a2.call(options, initial);
+      this.ensureWaiterTimers(initial);
+      this.evaluateWaiters();
+    });
+  }
+  wakeWaiters() {
+    this.evaluateWaiters();
+  }
+  dispose() {
+    this.disposed = true;
+    this.unsubscribe();
+    this.clearWaiterTimers();
+    if (this.waiters.size > 0) {
+      const now = Date.now();
+      const pending = Array.from(this.waiters);
+      this.waiters.clear();
+      for (const waiter of pending) {
+        waiter.resolve({
+          ready: false,
+          waitedMs: now - waiter.startedAt,
+          initialState: waiter.initialState,
+          finalState: "uninitialized"
+        });
+      }
+    }
+  }
+  handleStatusChange() {
+    const snap = this.inspect();
+    if (snap.state !== "settled" && snap.state !== "not-enabled") {
+      this.settledSince = null;
+    }
+    this.evaluateWaiters();
+  }
+  ensureWaiterTimers(snapshot) {
+    if (this.waiters.size === 0 || this.disposed) {
+      this.clearWaiterTimers();
+      return;
+    }
+    if (!this.safetyInterval) {
+      this.safetyInterval = setInterval(() => {
+        this.evaluateWaiters();
+      }, _ObsidianSyncGate.SETTLE_QUIET_MS);
+    }
+    if (snapshot.state === "settled" && this.settledSince !== null) {
+      const remaining = Math.max(10, _ObsidianSyncGate.SETTLE_QUIET_MS - (Date.now() - this.settledSince));
+      if (this.settleTimer)
+        clearTimeout(this.settleTimer);
+      this.settleTimer = setTimeout(() => {
+        this.settleTimer = null;
+        this.evaluateWaiters();
+      }, remaining);
+    } else if (this.settleTimer) {
+      clearTimeout(this.settleTimer);
+      this.settleTimer = null;
+    }
+  }
+  clearWaiterTimers() {
+    if (this.settleTimer) {
+      clearTimeout(this.settleTimer);
+      this.settleTimer = null;
+    }
+    if (this.safetyInterval) {
+      clearInterval(this.safetyInterval);
+      this.safetyInterval = null;
+    }
+  }
+  evaluateWaiters() {
+    var _a, _b;
+    if (this.waiters.size === 0) {
+      this.clearWaiterTimers();
+      return;
+    }
+    const snap = this.inspect();
+    const settledNow = !this.enabled || snap.state === "not-enabled" || snap.state === "settled" && this.settledSince !== null && Date.now() - this.settledSince >= _ObsidianSyncGate.SETTLE_QUIET_MS;
+    const now = Date.now();
+    const reportKey = `${snap.state}|${this.formatStatusLabel(snap)}`;
+    for (const waiter of Array.from(this.waiters)) {
+      if (this.disposed || ((_a = waiter.isCancelled) == null ? void 0 : _a.call(waiter))) {
+        this.waiters.delete(waiter);
+        waiter.resolve({
+          ready: false,
+          waitedMs: now - waiter.startedAt,
+          initialState: waiter.initialState,
+          finalState: snap.state
+        });
+        continue;
+      }
+      if (settledNow) {
+        this.waiters.delete(waiter);
+        waiter.resolve({
+          ready: true,
+          waitedMs: now - waiter.startedAt,
+          initialState: waiter.initialState,
+          finalState: snap.state
+        });
+        continue;
+      }
+      if (waiter.lastReportedKey !== reportKey) {
+        waiter.lastReportedKey = reportKey;
+        (_b = waiter.onStateChange) == null ? void 0 : _b.call(waiter, snap);
+      }
+    }
+    this.ensureWaiterTimers(snap);
+  }
+};
+var ObsidianSyncGate = _ObsidianSyncGate;
+// Matches Obsidian Sync's own requestSaveData persistence debounce (2000 ms).
+ObsidianSyncGate.SETTLE_QUIET_MS = 2e3;
+
 // src/sync/syncManager.ts
 var yieldToEventLoop = () => new Promise((resolve) => setTimeout(resolve, 0));
 var HARD_EXCLUDED_PREFIXES = [
@@ -916,8 +1231,12 @@ var SyncManager = class {
     this.watchTimers = /* @__PURE__ */ new Map();
     this.pendingWatchPaths = /* @__PURE__ */ new Set();
     this.pendingDeletePaths = /* @__PURE__ */ new Set();
+    this.pendingRenames = /* @__PURE__ */ new Map();
     this.deleteFlushTimer = null;
     this.singleFileLimit = pLimit(2);
+    this.startupSyncPending = false;
+    this.gateDrainPromise = null;
+    this.disposed = false;
     this.app = app;
     this.driveClient = driveClient;
     this.settings = settings;
@@ -927,6 +1246,23 @@ var SyncManager = class {
     this.localCache = localCache;
     this.manifestManager = new ManifestManager(driveClient);
     this.canvasConverter = new CanvasConverter(app);
+    this.obsidianSyncGate = new ObsidianSyncGate(app, settings.waitForObsidianSync !== false);
+  }
+  attachObsidianSyncGate() {
+    this.obsidianSyncGate.attach();
+  }
+  setStartupSyncPending(pending) {
+    this.startupSyncPending = pending;
+    if (!pending && !this.isSyncing) {
+      if (this.obsidianSyncGate.isSettled()) {
+        this.drainDeferredWatchdogWork();
+      } else if (this.hasDeferredWatchdogWork()) {
+        this.scheduleGateDrain();
+      }
+    }
+  }
+  getObsidianSyncSnapshot() {
+    return this.obsidianSyncGate.inspect();
   }
   updateSettings(settings) {
     if (this.settings.remoteFolderPath !== settings.remoteFolderPath) {
@@ -936,6 +1272,10 @@ var SyncManager = class {
       this.manifestManager.reset();
     }
     this.settings = settings;
+    this.obsidianSyncGate.setEnabled(settings.waitForObsidianSync !== false);
+    if (!settings.syncOnStartup && this.startupSyncPending && !this.isSyncing) {
+      this.setStartupSyncPending(false);
+    }
   }
   updateDriveClient(driveClient) {
     this.driveClient = driveClient;
@@ -943,10 +1283,15 @@ var SyncManager = class {
     this.activeManifest = null;
   }
   dispose() {
+    this.disposed = true;
+    this.startupSyncPending = false;
     for (const timer of this.watchTimers.values()) {
       clearTimeout(timer);
     }
     this.watchTimers.clear();
+    this.pendingWatchPaths.clear();
+    this.pendingDeletePaths.clear();
+    this.pendingRenames.clear();
     if (this.manifestSaveTimer) {
       clearTimeout(this.manifestSaveTimer);
       this.manifestSaveTimer = null;
@@ -955,7 +1300,74 @@ var SyncManager = class {
       clearTimeout(this.deleteFlushTimer);
       this.deleteFlushTimer = null;
     }
+    this.obsidianSyncGate.dispose();
     this.localCache.flushSync();
+  }
+  isOutboundDriveBlocked() {
+    return this.disposed || this.isSyncing || this.startupSyncPending || !this.obsidianSyncGate.isSettled();
+  }
+  hasDeferredWatchdogWork() {
+    return this.pendingWatchPaths.size > 0 || this.pendingDeletePaths.size > 0 || this.pendingRenames.size > 0 || this.manifestDirty && !this.manifestSaveTimer;
+  }
+  scheduleGateDrain() {
+    if (this.disposed || this.gateDrainPromise || this.isSyncing || this.startupSyncPending) {
+      return;
+    }
+    if (!this.hasDeferredWatchdogWork()) {
+      return;
+    }
+    this.gateDrainPromise = this.obsidianSyncGate.waitUntilSettled({ isCancelled: () => this.disposed }).then((res) => {
+      this.gateDrainPromise = null;
+      if (!res.ready || this.disposed || this.isSyncing || this.startupSyncPending) {
+        return;
+      }
+      if (res.waitedMs > 0) {
+        appendSyncAuditEvent({
+          event: "obsidianSyncGateReleased",
+          source: "watchdog",
+          waitedMs: res.waitedMs,
+          initialState: res.initialState,
+          finalState: res.finalState
+        });
+      }
+      this.drainDeferredWatchdogWork();
+    }).catch((err) => {
+      this.gateDrainPromise = null;
+      console.error("Gemini Sync: Error while waiting on Obsidian Sync gate for watchdog:", err);
+    });
+  }
+  drainDeferredWatchdogWork() {
+    if (this.isOutboundDriveBlocked()) {
+      if (this.hasDeferredWatchdogWork()) {
+        this.scheduleGateDrain();
+      }
+      return;
+    }
+    if (this.pendingRenames.size > 0) {
+      const renames = Array.from(this.pendingRenames.entries());
+      this.pendingRenames.clear();
+      for (const [newPath, oldPath] of renames) {
+        const abstract = this.app.vault.getAbstractFileByPath(newPath);
+        if (abstract instanceof import_obsidian.TFile) {
+          void this.handleFileRename(abstract, oldPath);
+        } else {
+          this.scheduleFileDelete(oldPath);
+        }
+      }
+    }
+    if (this.pendingWatchPaths.size > 0) {
+      const queued = Array.from(this.pendingWatchPaths);
+      this.pendingWatchPaths.clear();
+      for (const p of queued) {
+        void this.singleFileLimit(() => this.pushSingleFileByPath(p));
+      }
+    }
+    if (this.pendingDeletePaths.size > 0) {
+      void this.flushPendingDeletes();
+    }
+    if (this.manifestDirty && !this.manifestSaveTimer) {
+      this.scheduleManifestSave();
+    }
   }
   shouldSyncPath(filePath, extension) {
     const norm = filePath.replace(/\\/g, "/");
@@ -997,8 +1409,9 @@ var SyncManager = class {
     const filePath = file.path;
     const timer = setTimeout(() => {
       this.watchTimers.delete(filePath);
-      if (this.isSyncing) {
+      if (this.isOutboundDriveBlocked()) {
         this.pendingWatchPaths.add(filePath);
+        this.scheduleGateDrain();
         return;
       }
       void this.singleFileLimit(() => this.pushSingleFileByPath(filePath));
@@ -1009,13 +1422,34 @@ var SyncManager = class {
    * Handles file renames/moves via lightweight Drive metadata PATCH instead of delete+reupload.
    */
   async handleFileRename(file, oldPath) {
-    var _a;
+    var _a, _b;
     if (!this.settings.enableWatchdog || !this.driveClient.isReady())
       return;
     const oldTimer = this.watchTimers.get(oldPath);
     if (oldTimer) {
       clearTimeout(oldTimer);
       this.watchTimers.delete(oldPath);
+    }
+    if (this.startupSyncPending && !this.isSyncing) {
+      return;
+    }
+    if (this.isSyncing) {
+      if (this.localCache.get(oldPath) || ((_a = this.activeManifest) == null ? void 0 : _a.files[oldPath])) {
+        this.pendingDeletePaths.add(oldPath);
+      }
+      if (this.shouldSyncPath(file.path, file.extension)) {
+        this.pendingWatchPaths.add(file.path);
+      }
+      return;
+    }
+    if (!this.obsidianSyncGate.isSettled()) {
+      const originalOld = this.pendingRenames.get(oldPath) || oldPath;
+      this.pendingRenames.delete(oldPath);
+      if (originalOld !== file.path) {
+        this.pendingRenames.set(file.path, originalOld);
+      }
+      this.scheduleGateDrain();
+      return;
     }
     const shouldNowSync = this.shouldSyncPath(file.path, file.extension);
     const cachedOld = this.localCache.get(oldPath);
@@ -1033,7 +1467,7 @@ var SyncManager = class {
       const t0 = Date.now();
       const manifest = await this.ensureActiveManifest();
       const oldParentPath = oldPath.includes("/") ? oldPath.slice(0, oldPath.lastIndexOf("/")) : "";
-      const newParentPath = ((_a = file.parent) == null ? void 0 : _a.path) || "";
+      const newParentPath = ((_b = file.parent) == null ? void 0 : _b.path) || "";
       const isDocType = file.extension === "md" || file.extension === "canvas";
       const newRemoteName = isDocType ? file.basename : file.name;
       let newParentId;
@@ -1092,8 +1526,12 @@ var SyncManager = class {
   }
   async flushPendingDeletes() {
     var _a, _b;
-    if (this.isSyncing || this.pendingDeletePaths.size === 0)
+    if (this.pendingDeletePaths.size === 0)
       return;
+    if (this.isOutboundDriveBlocked()) {
+      this.scheduleGateDrain();
+      return;
+    }
     const paths = Array.from(this.pendingDeletePaths);
     this.pendingDeletePaths.clear();
     try {
@@ -1121,7 +1559,12 @@ var SyncManager = class {
     }
   }
   async pushSingleFileByPath(filePath) {
-    var _a, _b, _c;
+    var _a, _b, _c, _d;
+    if (this.isOutboundDriveBlocked()) {
+      this.pendingWatchPaths.add(filePath);
+      this.scheduleGateDrain();
+      return;
+    }
     const abstract = this.app.vault.getAbstractFileByPath(filePath);
     if (!(abstract instanceof import_obsidian.TFile))
       return;
@@ -1144,8 +1587,19 @@ var SyncManager = class {
         }
         return;
       }
+      const manifestEntry = (_a = this.activeManifest) == null ? void 0 : _a.files[abstract.path];
+      if (manifestEntry && manifestEntry.hash === hash && manifestEntry.driveId) {
+        this.localCache.set({
+          path: abstract.path,
+          driveId: manifestEntry.driveId,
+          hash,
+          lastModified: abstract.stat.mtime
+        });
+        this.localCache.scheduleFlush();
+        return;
+      }
       const mimeType = this.getMimeTypeForFile(abstract);
-      let driveId = (cached == null ? void 0 : cached.driveId) || ((_b = (_a = this.activeManifest) == null ? void 0 : _a.files[abstract.path]) == null ? void 0 : _b.driveId) || null;
+      let driveId = (cached == null ? void 0 : cached.driveId) || ((_c = (_b = this.activeManifest) == null ? void 0 : _b.files[abstract.path]) == null ? void 0 : _c.driveId) || null;
       let action = "patch";
       if (driveId) {
         try {
@@ -1160,7 +1614,7 @@ var SyncManager = class {
       }
       if (!driveId) {
         action = "create";
-        const parentId = await this.ensureFolderStructure(((_c = abstract.parent) == null ? void 0 : _c.path) || "");
+        const parentId = await this.ensureFolderStructure(((_d = abstract.parent) == null ? void 0 : _d.path) || "");
         const remoteName = abstract.extension === "md" || abstract.extension === "canvas" ? abstract.basename : abstract.name;
         driveId = await this.driveClient.uploadFile(remoteName, content, mimeType, parentId);
       }
@@ -1208,8 +1662,12 @@ var SyncManager = class {
       clearTimeout(this.manifestSaveTimer);
     this.manifestSaveTimer = setTimeout(async () => {
       this.manifestSaveTimer = null;
-      if (!this.manifestDirty || this.isSyncing || !this.activeManifest)
+      if (!this.manifestDirty || !this.activeManifest)
         return;
+      if (this.isOutboundDriveBlocked()) {
+        this.scheduleGateDrain();
+        return;
+      }
       try {
         const rootId = await this.getVaultRoot();
         this.activeManifest.lastSync = Date.now();
@@ -1223,6 +1681,7 @@ var SyncManager = class {
   cancelSync() {
     if (this.isSyncing) {
       this.cancelRequested = true;
+      this.obsidianSyncGate.wakeWaiters();
       this.updateStatus("Gemini Sync: Cancelling...", void 0, false);
       this.notifier.notify("Gemini Sync: Cancellation requested...");
     }
@@ -1233,7 +1692,15 @@ var SyncManager = class {
       return;
     }
     this.isSyncing = true;
+    this.cancelRequested = false;
     try {
+      const gateResult = await this.waitForObsidianSync(false);
+      if (!gateResult.ready || this.cancelRequested) {
+        this.notifier.notify("Force Resync cancelled while waiting for Obsidian Sync.");
+        this.updateStatus("Gemini Sync: Cancelled", 5e3);
+        this.isSyncing = false;
+        return;
+      }
       this.updateStatus("Gemini Sync: Deleting remote folder...", void 0, false);
       const rootName = this.settings.remoteFolderPath || this.app.vault.getName();
       const rootId = await this.driveClient.getFileId(rootName, "root", "application/vnd.google-apps.folder");
@@ -1291,6 +1758,9 @@ var SyncManager = class {
       return;
     }
     if (!this.driveClient.isReady()) {
+      if (options.isStartup) {
+        this.startupSyncPending = false;
+      }
       if (!silent)
         this.notifier.notify("Gemini Sync: Not authenticated.");
       return;
@@ -1304,11 +1774,34 @@ var SyncManager = class {
     let deletedCount = 0;
     let deduplicatedManifests = 0;
     let manifestSaved = false;
+    let obsidianSyncWaitMs = 0;
     try {
       if (!silent)
         this.notifier.notify("Gemini Sync: Starting strict mirror sync...");
       this.updateStatus("Gemini Sync: Initializing...", void 0, true);
-      await this.waitForObsidianSync();
+      const gateResult = await this.waitForObsidianSync(silent);
+      obsidianSyncWaitMs = gateResult.waitedMs;
+      if (!gateResult.ready || this.cancelRequested) {
+        if (!silent)
+          this.notifier.notify("Gemini Sync: Cancelled while waiting for Obsidian Sync.");
+        this.updateStatus("Gemini Sync: Cancelled", 5e3);
+        appendSyncAuditEvent({
+          event: "syncVaultAbortedOnGate",
+          silent,
+          isStartup: Boolean(options.isStartup),
+          waitedMs: gateResult.waitedMs,
+          initialState: gateResult.initialState,
+          finalState: gateResult.finalState
+        });
+        return;
+      }
+      for (const timer of this.watchTimers.values()) {
+        clearTimeout(timer);
+      }
+      this.watchTimers.clear();
+      this.pendingWatchPaths.clear();
+      this.pendingDeletePaths.clear();
+      this.pendingRenames.clear();
       const rootId = await this.getVaultRoot();
       const loadRes = await this.manifestManager.loadManifest(rootId);
       deduplicatedManifests = loadRes.deduplicatedCount;
@@ -1462,7 +1955,7 @@ var SyncManager = class {
         }
       }
       await Promise.all(promises);
-      if (!this.cancelRequested) {
+      if (!this.cancelRequested && this.obsidianSyncGate.isSettled()) {
         const remotePaths = Object.keys(remoteManifest.files);
         const toDelete = [];
         for (const remotePath of remotePaths) {
@@ -1502,7 +1995,9 @@ var SyncManager = class {
         appendSyncAuditEvent({
           event: "syncVault",
           silent,
+          isStartup: Boolean(options.isStartup),
           durationMs: durMs,
+          obsidianSyncWaitMs,
           totalFiles,
           uploadedCount,
           recoveredCount,
@@ -1538,15 +2033,11 @@ var SyncManager = class {
       this.updateStatus("Gemini Sync: Failed", void 0);
     } finally {
       this.isSyncing = false;
-      if (this.pendingWatchPaths.size > 0) {
-        const queued = Array.from(this.pendingWatchPaths);
-        this.pendingWatchPaths.clear();
-        for (const p of queued) {
-          void this.singleFileLimit(() => this.pushSingleFileByPath(p));
-        }
-      }
-      if (this.pendingDeletePaths.size > 0) {
-        void this.flushPendingDeletes();
+      this.startupSyncPending = false;
+      if (this.obsidianSyncGate.isSettled()) {
+        this.drainDeferredWatchdogWork();
+      } else if (this.hasDeferredWatchdogWork()) {
+        this.scheduleGateDrain();
       }
     }
   }
@@ -1692,34 +2183,47 @@ var SyncManager = class {
     }
     return parentId;
   }
-  async waitForObsidianSync() {
-    const internalPlugins = this.app.internalPlugins;
-    if (!internalPlugins)
-      return;
-    const syncPlugin = internalPlugins.plugins["sync"];
-    if (!syncPlugin || !syncPlugin.enabled)
-      return;
-    const syncInstance = syncPlugin.instance;
-    if (!syncInstance)
-      return;
-    const getStatus = () => syncInstance.status;
-    const isInactive = (s) => ["fully_synced", "paused", "error"].includes(s);
-    const currentStatus = getStatus();
-    if (!currentStatus || isInactive(currentStatus))
-      return;
-    this.updateStatus("Waiting for Obsidian Sync...", void 0, true);
-    return new Promise((resolve) => {
-      let checks = 0;
-      const maxChecks = 30;
-      const interval = window.setInterval(() => {
-        checks++;
-        const status = getStatus();
-        if (this.cancelRequested || isInactive(status) || checks >= maxChecks) {
-          clearInterval(interval);
-          resolve();
-        }
-      }, 1e3);
+  async waitForObsidianSync(silent) {
+    if (this.obsidianSyncGate.isSettled()) {
+      const snap = this.obsidianSyncGate.inspect();
+      return {
+        ready: true,
+        waitedMs: 0,
+        initialState: snap.state,
+        finalState: snap.state
+      };
+    }
+    const initialSnap = this.obsidianSyncGate.inspect();
+    const initialLabel = this.obsidianSyncGate.formatStatusLabel(initialSnap);
+    this.updateStatus(`Gemini Sync: Waiting for Obsidian Sync (${initialLabel})...`, void 0, true);
+    if (!silent && (initialSnap.state === "paused" || initialSnap.state === "error")) {
+      this.notifier.notify(`Gemini Sync: Waiting for Obsidian Sync (${initialLabel}) before syncing to Drive.`);
+    }
+    appendSyncAuditEvent({
+      event: "obsidianSyncGateWaitStart",
+      silent,
+      state: initialSnap.state,
+      rawStatus: initialSnap.rawStatus,
+      syncStatus: initialSnap.syncStatus,
+      ready: initialSnap.ready,
+      pendingServerFiles: initialSnap.pendingServerFiles
     });
+    const result = await this.obsidianSyncGate.waitUntilSettled({
+      isCancelled: () => this.cancelRequested || this.disposed,
+      onStateChange: (snap) => {
+        const label = this.obsidianSyncGate.formatStatusLabel(snap);
+        this.updateStatus(`Gemini Sync: Waiting for Obsidian Sync (${label})...`, void 0, true);
+      }
+    });
+    appendSyncAuditEvent({
+      event: result.ready ? "obsidianSyncGateReleased" : "obsidianSyncGateAborted",
+      source: "syncVault",
+      silent,
+      waitedMs: result.waitedMs,
+      initialState: result.initialState,
+      finalState: result.finalState
+    });
+    return result;
   }
 };
 
@@ -2042,6 +2546,7 @@ var DEFAULT_SETTINGS = {
   remoteFolderPath: "",
   syncOnStartup: true,
   startupDelaySeconds: 30,
+  waitForObsidianSync: true,
   enableWatchdog: true,
   watchDebounceSeconds: 60,
   syncImages: true,
@@ -2101,6 +2606,10 @@ var GeminiSyncPlugin = class extends import_obsidian5.Plugin {
     });
     this.configurePeriodicSync();
     this.app.workspace.onLayoutReady(() => {
+      this.syncManager.attachObsidianSyncGate();
+      if (this.settings.syncOnStartup && this.driveClient.isReady()) {
+        this.syncManager.setStartupSyncPending(true);
+      }
       this.registerEvent(this.app.vault.on("modify", (file) => {
         if (file instanceof import_obsidian5.TFile)
           this.syncManager.scheduleFileSync(file);
@@ -2122,7 +2631,7 @@ var GeminiSyncPlugin = class extends import_obsidian5.Plugin {
           const delayMs = Math.max(5, this.settings.startupDelaySeconds || 30) * 1e3;
           this.startupTimeoutId = window.setTimeout(async () => {
             this.startupTimeoutId = void 0;
-            await this.syncManager.syncVault({ silent: true });
+            await this.syncManager.syncVault({ silent: true, isStartup: true });
           }, delayMs);
         };
         if (this.app.metadataCache.initialized) {
@@ -2225,6 +2734,10 @@ var GeminiSyncSettingTab = class extends import_obsidian5.PluginSettingTab {
       await this.plugin.saveSettings();
     }));
     containerEl.createEl("h3", { text: "Synchronization Options" });
+    new import_obsidian5.Setting(containerEl).setName("Wait for Obsidian Sync Before Pushing to Drive").setDesc('Block all Google Drive uploads, renames, and deletes until Obsidian Sync reaches "Fully synced" (prevents pushing stale notes when switching computers).').addToggle((toggle) => toggle.setValue(this.plugin.settings.waitForObsidianSync !== false).onChange(async (value) => {
+      this.plugin.settings.waitForObsidianSync = value;
+      await this.plugin.saveSettings();
+    }));
     new import_obsidian5.Setting(containerEl).setName("Enable Incremental Watchdog (Real-time Mobile Sync)").setDesc("Automatically push only the modified note after a short debounce so Gemini Mobile stays up to date with near-zero CPU usage.").addToggle((toggle) => toggle.setValue(this.plugin.settings.enableWatchdog).onChange(async (value) => {
       this.plugin.settings.enableWatchdog = value;
       await this.plugin.saveSettings();

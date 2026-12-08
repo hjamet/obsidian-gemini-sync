@@ -24,6 +24,7 @@ export interface GeminiSyncSettings {
     remoteFolderPath: string;
     syncOnStartup: boolean;
     startupDelaySeconds: number;
+    waitForObsidianSync: boolean;
     enableWatchdog: boolean;
     watchDebounceSeconds: number;
     syncImages: boolean;
@@ -41,6 +42,7 @@ const DEFAULT_SETTINGS: GeminiSyncSettings = {
     remoteFolderPath: '',
     syncOnStartup: true,
     startupDelaySeconds: 30,
+    waitForObsidianSync: true,
     enableWatchdog: true,
     watchDebounceSeconds: 60,
     syncImages: true,
@@ -125,6 +127,14 @@ export default class GeminiSyncPlugin extends Plugin {
 
         // Register watchdog listeners & deprioritized startup reconciliation ONLY after layout is ready
         this.app.workspace.onLayoutReady(() => {
+            // Attach to Obsidian core Sync immediately so gate tracks startup catch-up from boot
+            this.syncManager.attachObsidianSyncGate();
+
+            // Block watchdog pushes during boot until Obsidian Sync + startup reconciliation settle
+            if (this.settings.syncOnStartup && this.driveClient.isReady()) {
+                this.syncManager.setStartupSyncPending(true);
+            }
+
             // Incremental per-file watchdog (60s debounce -> single PATCH for instant Mobile Gemini continuity)
             this.registerEvent(this.app.vault.on('modify', (file) => {
                 if (file instanceof TFile) this.syncManager.scheduleFileSync(file);
@@ -139,13 +149,13 @@ export default class GeminiSyncPlugin extends Plugin {
                 if (file instanceof TFile) this.syncManager.scheduleFileDelete(file.path);
             }));
 
-            // Deprioritized startup reconciliation (keeps syncOnStartup=true, runs after T+30s when Obsidian has settled)
+            // Deprioritized startup reconciliation (runs after T+30s AND waits for Obsidian Sync to finish)
             if (this.settings.syncOnStartup) {
                 const triggerSync = () => {
                     const delayMs = Math.max(5, this.settings.startupDelaySeconds || 30) * 1000;
                     this.startupTimeoutId = window.setTimeout(async () => {
                         this.startupTimeoutId = undefined;
-                        await this.syncManager.syncVault({ silent: true });
+                        await this.syncManager.syncVault({ silent: true, isStartup: true });
                     }, delayMs);
                 };
 
@@ -281,6 +291,16 @@ class GeminiSyncSettingTab extends PluginSettingTab {
                 }));
 
         containerEl.createEl('h3', { text: 'Synchronization Options' });
+
+        new Setting(containerEl)
+            .setName('Wait for Obsidian Sync Before Pushing to Drive')
+            .setDesc('Block all Google Drive uploads, renames, and deletes until Obsidian Sync reaches "Fully synced" (prevents pushing stale notes when switching computers).')
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.waitForObsidianSync !== false)
+                .onChange(async (value) => {
+                    this.plugin.settings.waitForObsidianSync = value;
+                    await this.plugin.saveSettings();
+                }));
 
         new Setting(containerEl)
             .setName('Enable Incremental Watchdog (Real-time Mobile Sync)')
