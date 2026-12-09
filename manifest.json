@@ -1,7 +1,7 @@
 {
     "id": "gemini-sync",
     "name": "Gemini Sync",
-    "version": "2.3.0",
+    "version": "2.3.1",
     "minAppVersion": "0.15.0",
     "description": "Strict unidirectional mirroring from Obsidian to Google Drive (Gemini compatible) with Obsidian Sync gate, 60s per-note watchdog, and deprioritized startup reconciliation.",
     "author": "Antigravity",

@@ -325,7 +325,7 @@ export class DriveClient {
         const res = await this.authorizedFetch(`${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?${params.toString()}`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json; charset=UTF-8' },
-            body: JSON.stringify({ name: newName })
+            body: JSON.stringify({ name: newName, trashed: false })
         });
         if (!res.ok) {
             const txt = await res.text();
@@ -407,7 +407,7 @@ export class DriveClient {
 
     private async updateFileMultipart(fileId: string, blob: Blob, mimeType: string): Promise<void> {
         const boundary = this.buildMultipartBoundary();
-        const body = await this.buildMultipartBody(boundary, {}, blob, mimeType);
+        const body = await this.buildMultipartBody(boundary, { trashed: false }, blob, mimeType);
         const bodyBytes = new Uint8Array(body);
 
         const res = await this.authorizedFetch(`${DRIVE_UPLOAD_BASE}/files/${encodeURIComponent(fileId)}?uploadType=multipart`, {
@@ -492,7 +492,7 @@ export class DriveClient {
                         'X-Upload-Content-Type': mimeType,
                         'X-Upload-Content-Length': blob.size.toString()
                     },
-                    body: JSON.stringify({})
+                    body: JSON.stringify({ trashed: false })
                 });
 
                 if (!initRes.ok) {
@@ -553,6 +553,35 @@ export class DriveClient {
             const txt = await res.text();
             throw new DriveHttpError(`Failed to trash file ${fileId}: ${res.status} ${txt}`, res.status, txt);
         }
+    }
+
+    /**
+     * Restores a trashed file on Google Drive (sets trashed = false).
+     */
+    async untrashFile(fileId: string): Promise<void> {
+        const res = await this.authorizedFetch(`${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?fields=id,trashed`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+            body: JSON.stringify({ trashed: false })
+        });
+
+        if (!res.ok) {
+            const txt = await res.text();
+            throw new DriveHttpError(`Failed to untrash file ${fileId}: ${res.status} ${txt}`, res.status, txt);
+        }
+    }
+
+    /**
+     * Lists IDs of all trashed files visible to this app (drive.file scope) so syncVault
+     * can detect and self-heal manifest entries stuck in Google Drive Trash.
+     */
+    async listTrashedFileIds(): Promise<Set<string>> {
+        const files = await this.listFilesByQuery('trashed = true', 'files(id)');
+        const ids = new Set<string>();
+        for (const f of files) {
+            if (f.id) ids.add(f.id);
+        }
+        return ids;
     }
 
     private async isDescendant(childId: string, ancestorId: string): Promise<boolean> {

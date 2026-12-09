@@ -464,7 +464,7 @@ export class SyncManager {
             }
 
             const mimeType = this.getMimeTypeForFile(abstract);
-            let driveId = cached?.driveId || this.activeManifest?.files[abstract.path]?.driveId || null;
+            let driveId = this.activeManifest?.files[abstract.path]?.driveId || cached?.driveId || null;
             let action: 'patch' | 'create' = 'patch';
 
             if (driveId) {
@@ -650,6 +650,7 @@ export class SyncManager {
         this.folderIdCache.clear();
 
         let uploadedCount = 0;
+        let restoredCount = 0;
         let recoveredCount = 0;
         let deletedCount = 0;
         let deduplicatedManifests = 0;
@@ -689,8 +690,11 @@ export class SyncManager {
 
             const rootId = await this.getVaultRoot();
 
-            // 1. Load & automatically deduplicate remote manifest
-            const loadRes = await this.manifestManager.loadManifest(rootId);
+            // 1. Load & automatically deduplicate remote manifest + list trashed Drive IDs to heal zombie-trashed entries
+            const [loadRes, trashedDriveIds] = await Promise.all([
+                this.manifestManager.loadManifest(rootId),
+                this.driveClient.listTrashedFileIds()
+            ]);
             deduplicatedManifests = loadRes.deduplicatedCount;
             const remoteManifest = loadRes.manifest || this.manifestManager.createEmptyManifest();
             this.activeManifest = remoteManifest;
@@ -708,6 +712,7 @@ export class SyncManager {
             const limit = pLimit(2);
             const promises: Promise<void>[] = [];
             const filesToUpload: TFile[] = [];
+            const filesToRestore: TFile[] = [];
 
             // 3. Fast RAM-first diff pass (O(1) mtime lookup against external cache)
             this.updateStatus('Gemini Sync: Checking local changes...', undefined, true);
@@ -725,6 +730,8 @@ export class SyncManager {
                     continue;
                 }
 
+                const isRemoteTrashed = Boolean(remoteEntry.driveId && trashedDriveIds.has(remoteEntry.driveId));
+
                 let localHash: string;
                 const cachedEntry = this.localCache.get(file.path);
                 if (cachedEntry && cachedEntry.lastModified === file.stat.mtime && cachedEntry.hash) {
@@ -734,17 +741,61 @@ export class SyncManager {
                 }
 
                 if (remoteEntry.hash === localHash) {
-                    this.localCache.set({
-                        path: file.path,
-                        driveId: remoteEntry.driveId,
-                        hash: localHash,
-                        lastModified: file.stat.mtime
-                    });
-                    keptRemotePaths.add(file.path);
-                    processedCount++;
+                    if (isRemoteTrashed) {
+                        filesToRestore.push(file);
+                    } else {
+                        this.localCache.set({
+                            path: file.path,
+                            driveId: remoteEntry.driveId,
+                            hash: localHash,
+                            lastModified: file.stat.mtime
+                        });
+                        keptRemotePaths.add(file.path);
+                        processedCount++;
+                    }
                 } else {
                     filesToUpload.push(file);
                 }
+            }
+
+            // 3b. Restore any manifest entries whose Drive file is stuck in Trash (without re-uploading unchanged content)
+            if (filesToRestore.length > 0 && !this.cancelRequested) {
+                const restorePromises: Promise<void>[] = [];
+                for (const file of filesToRestore) {
+                    if (this.cancelRequested) break;
+                    restorePromises.push(limit(async () => {
+                        if (this.cancelRequested) return;
+                        await yieldToEventLoop();
+                        const remoteEntry = remoteManifest.files[file.path];
+                        if (!remoteEntry?.driveId) {
+                            filesToUpload.push(file);
+                            return;
+                        }
+                        try {
+                            await this.driveClient.untrashFile(remoteEntry.driveId);
+                            this.localCache.set({
+                                path: file.path,
+                                driveId: remoteEntry.driveId,
+                                hash: remoteEntry.hash,
+                                lastModified: file.stat.mtime
+                            });
+                            keptRemotePaths.add(file.path);
+                            restoredCount++;
+                            processedCount++;
+                            this.updateStatus(`Gemini Sync: Restored ${restoredCount}/${filesToRestore.length} trashed file(s)...`, undefined, true);
+                        } catch (err: any) {
+                            if (err instanceof DriveHttpError && err.status === 404) {
+                                delete remoteManifest.files[file.path];
+                                this.localCache.delete(file.path);
+                                filesToUpload.push(file);
+                            } else {
+                                console.error(`Failed to restore trashed Drive file for ${file.path}:`, err);
+                                keptRemotePaths.add(file.path);
+                            }
+                        }
+                    }));
+                }
+                await Promise.all(restorePromises);
             }
 
             // Group dirty files by folder
@@ -861,6 +912,9 @@ export class SyncManager {
                             }
                         } catch (err) {
                             console.error(`Failed to sync ${file.path}:`, err);
+                            if (remoteManifest.files[file.path]) {
+                                keptRemotePaths.add(file.path);
+                            }
                         }
                     }));
                 }
@@ -917,6 +971,7 @@ export class SyncManager {
                     obsidianSyncWaitMs,
                     totalFiles,
                     uploadedCount,
+                    restoredCount,
                     recoveredCount,
                     deletedCount,
                     deduplicatedManifests,
@@ -924,14 +979,18 @@ export class SyncManager {
                 });
 
                 if (!silent) {
-                    const summary = uploadedCount === 0 && deletedCount === 0
+                    const summary = uploadedCount === 0 && restoredCount === 0 && deletedCount === 0
                         ? 'Gemini Sync: Already up to date.'
-                        : `Gemini Sync: ${uploadedCount} uploaded, ${deletedCount} cleaned.`;
+                        : `Gemini Sync: ${uploadedCount} uploaded, ${restoredCount} restored, ${deletedCount} cleaned.`;
                     this.notifier.notify(summary);
                 }
+                const statusParts: string[] = [];
+                if (uploadedCount > 0) statusParts.push(`${uploadedCount}↑`);
+                if (restoredCount > 0) statusParts.push(`${restoredCount}↺`);
+                if (deletedCount > 0) statusParts.push(`${deletedCount}×`);
                 this.updateStatus(
-                    uploadedCount > 0 || deletedCount > 0
-                        ? `Gemini Sync: ✓ ${uploadedCount}↑ ${deletedCount}×`
+                    statusParts.length > 0
+                        ? `Gemini Sync: ✓ ${statusParts.join(' ')}`
                         : 'Gemini Sync: ✓',
                     5000
                 );
