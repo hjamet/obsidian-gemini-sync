@@ -1263,6 +1263,7 @@ var SyncManager = class {
     this.singleFileLimit = pLimit(2);
     this.startupSyncPending = false;
     this.gateDrainPromise = null;
+    this.failedPathsNotified = /* @__PURE__ */ new Set();
     this.disposed = false;
     this.app = app;
     this.driveClient = driveClient;
@@ -1585,6 +1586,21 @@ var SyncManager = class {
       console.error("Gemini Sync: Failed flushing watchdog deletes:", err);
     }
   }
+  reportUploadFailure(source, filePath, err) {
+    const status = err instanceof DriveHttpError ? err.status : typeof (err == null ? void 0 : err.status) === "number" ? err.status : 0;
+    const msg = String((err == null ? void 0 : err.message) || err);
+    appendSyncAuditEvent({
+      event: source === "watchdog" ? "watchdogError" : "syncFileError",
+      path: filePath,
+      status: status || void 0,
+      error: msg.slice(0, 600)
+    });
+    if (!this.failedPathsNotified.has(filePath)) {
+      this.failedPathsNotified.add(filePath);
+      const hint = status === 400 ? " (HTTP 400 \u2014 possible Google Docs 1.02M-char conversion limit)" : status ? ` (HTTP ${status})` : "";
+      this.notifier.notify(`Gemini Sync: Failed to sync ${filePath}${hint}`);
+    }
+  }
   async pushSingleFileByPath(filePath) {
     var _a, _b, _c, _d;
     if (this.isOutboundDriveBlocked()) {
@@ -1661,11 +1677,13 @@ var SyncManager = class {
       };
       this.scheduleManifestSave();
       const durationMs = Date.now() - t0;
+      this.failedPathsNotified.delete(abstract.path);
       this.updateStatus(`Gemini Sync: \u2191 ${abstract.basename}`, 4e3, false);
       appendSyncAuditEvent({ event: "watchdogPush", action, path: abstract.path, durationMs });
     } catch (err) {
       console.error(`Gemini Sync Watchdog failed for ${filePath}:`, err);
-      appendSyncAuditEvent({ event: "watchdogError", path: filePath, error: String((err == null ? void 0 : err.message) || err).slice(0, 180) });
+      this.reportUploadFailure("watchdog", filePath, err);
+      this.updateStatus(`Gemini Sync: \u26A0 ${path.basename(filePath)}`, 8e3, false);
     }
   }
   async ensureActiveManifest() {
@@ -1797,6 +1815,7 @@ var SyncManager = class {
     this.cancelRequested = false;
     this.folderIdCache.clear();
     let uploadedCount = 0;
+    let failedCount = 0;
     let restoredCount = 0;
     let recoveredCount = 0;
     let deletedCount = 0;
@@ -2015,6 +2034,7 @@ var SyncManager = class {
                   lastModified: file.stat.mtime
                 });
               }
+              this.failedPathsNotified.delete(file.path);
               keptRemotePaths.add(file.path);
               filesSinceLastSave++;
               const now = Date.now();
@@ -2026,7 +2046,9 @@ var SyncManager = class {
                 manifestSaved = true;
               }
             } catch (err) {
+              failedCount++;
               console.error(`Failed to sync ${file.path}:`, err);
+              this.reportUploadFailure("syncVault", file.path, err);
               if (remoteManifest.files[file.path]) {
                 keptRemotePaths.add(file.path);
               }
@@ -2080,6 +2102,7 @@ var SyncManager = class {
           obsidianSyncWaitMs,
           totalFiles,
           uploadedCount,
+          failedCount,
           restoredCount,
           recoveredCount,
           deletedCount,
@@ -2087,7 +2110,7 @@ var SyncManager = class {
           manifestSaved
         });
         if (!silent) {
-          const summary = uploadedCount === 0 && restoredCount === 0 && deletedCount === 0 ? "Gemini Sync: Already up to date." : `Gemini Sync: ${uploadedCount} uploaded, ${restoredCount} restored, ${deletedCount} cleaned.`;
+          const summary = uploadedCount === 0 && restoredCount === 0 && deletedCount === 0 && failedCount === 0 ? "Gemini Sync: Already up to date." : `Gemini Sync: ${uploadedCount} uploaded, ${restoredCount} restored, ${deletedCount} cleaned${failedCount > 0 ? `, ${failedCount} failed` : ""}.`;
           this.notifier.notify(summary);
         }
         const statusParts = [];
@@ -2097,9 +2120,11 @@ var SyncManager = class {
           statusParts.push(`${restoredCount}\u21BA`);
         if (deletedCount > 0)
           statusParts.push(`${deletedCount}\xD7`);
+        if (failedCount > 0)
+          statusParts.push(`${failedCount}\u26A0`);
         this.updateStatus(
-          statusParts.length > 0 ? `Gemini Sync: \u2713 ${statusParts.join(" ")}` : "Gemini Sync: \u2713",
-          5e3
+          statusParts.length > 0 ? `Gemini Sync: ${failedCount > 0 ? "\u26A0" : "\u2713"} ${statusParts.join(" ")}` : "Gemini Sync: \u2713",
+          failedCount > 0 ? 1e4 : 5e3
         );
       } else {
         this.notifier.notify("Gemini Sync: Cancelled.");

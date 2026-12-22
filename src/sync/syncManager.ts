@@ -52,6 +52,7 @@ export class SyncManager {
     private obsidianSyncGate: ObsidianSyncGate;
     private startupSyncPending: boolean = false;
     private gateDrainPromise: Promise<void> | null = null;
+    private failedPathsNotified: Set<string> = new Set();
     private disposed: boolean = false;
     onSaveSettings: () => Promise<void>;
     notifier: Notifier;
@@ -420,6 +421,24 @@ export class SyncManager {
         }
     }
 
+    private reportUploadFailure(source: 'watchdog' | 'syncVault', filePath: string, err: any): void {
+        const status = err instanceof DriveHttpError ? err.status : (typeof err?.status === 'number' ? err.status : 0);
+        const msg = String(err?.message || err);
+        appendSyncAuditEvent({
+            event: source === 'watchdog' ? 'watchdogError' : 'syncFileError',
+            path: filePath,
+            status: status || undefined,
+            error: msg.slice(0, 600)
+        });
+        if (!this.failedPathsNotified.has(filePath)) {
+            this.failedPathsNotified.add(filePath);
+            const hint = status === 400
+                ? ' (HTTP 400 — possible Google Docs 1.02M-char conversion limit)'
+                : (status ? ` (HTTP ${status})` : '');
+            this.notifier.notify(`Gemini Sync: Failed to sync ${filePath}${hint}`);
+        }
+    }
+
     private async pushSingleFileByPath(filePath: string): Promise<void> {
         if (this.isOutboundDriveBlocked()) {
             this.pendingWatchPaths.add(filePath);
@@ -504,11 +523,13 @@ export class SyncManager {
             this.scheduleManifestSave();
 
             const durationMs = Date.now() - t0;
+            this.failedPathsNotified.delete(abstract.path);
             this.updateStatus(`Gemini Sync: ↑ ${abstract.basename}`, 4000, false);
             appendSyncAuditEvent({ event: 'watchdogPush', action, path: abstract.path, durationMs });
         } catch (err: any) {
             console.error(`Gemini Sync Watchdog failed for ${filePath}:`, err);
-            appendSyncAuditEvent({ event: 'watchdogError', path: filePath, error: String(err?.message || err).slice(0, 180) });
+            this.reportUploadFailure('watchdog', filePath, err);
+            this.updateStatus(`Gemini Sync: ⚠ ${path.basename(filePath)}`, 8000, false);
         }
     }
 
@@ -650,6 +671,7 @@ export class SyncManager {
         this.folderIdCache.clear();
 
         let uploadedCount = 0;
+        let failedCount = 0;
         let restoredCount = 0;
         let recoveredCount = 0;
         let deletedCount = 0;
@@ -898,6 +920,7 @@ export class SyncManager {
                                 });
                             }
 
+                            this.failedPathsNotified.delete(file.path);
                             keptRemotePaths.add(file.path);
 
                             // Incremental checkpoint save every 50 uploads or 30s
@@ -911,7 +934,9 @@ export class SyncManager {
                                 manifestSaved = true;
                             }
                         } catch (err) {
+                            failedCount++;
                             console.error(`Failed to sync ${file.path}:`, err);
+                            this.reportUploadFailure('syncVault', file.path, err);
                             if (remoteManifest.files[file.path]) {
                                 keptRemotePaths.add(file.path);
                             }
@@ -971,6 +996,7 @@ export class SyncManager {
                     obsidianSyncWaitMs,
                     totalFiles,
                     uploadedCount,
+                    failedCount,
                     restoredCount,
                     recoveredCount,
                     deletedCount,
@@ -979,20 +1005,21 @@ export class SyncManager {
                 });
 
                 if (!silent) {
-                    const summary = uploadedCount === 0 && restoredCount === 0 && deletedCount === 0
+                    const summary = uploadedCount === 0 && restoredCount === 0 && deletedCount === 0 && failedCount === 0
                         ? 'Gemini Sync: Already up to date.'
-                        : `Gemini Sync: ${uploadedCount} uploaded, ${restoredCount} restored, ${deletedCount} cleaned.`;
+                        : `Gemini Sync: ${uploadedCount} uploaded, ${restoredCount} restored, ${deletedCount} cleaned${failedCount > 0 ? `, ${failedCount} failed` : ''}.`;
                     this.notifier.notify(summary);
                 }
                 const statusParts: string[] = [];
                 if (uploadedCount > 0) statusParts.push(`${uploadedCount}↑`);
                 if (restoredCount > 0) statusParts.push(`${restoredCount}↺`);
                 if (deletedCount > 0) statusParts.push(`${deletedCount}×`);
+                if (failedCount > 0) statusParts.push(`${failedCount}⚠`);
                 this.updateStatus(
                     statusParts.length > 0
-                        ? `Gemini Sync: ✓ ${statusParts.join(' ')}`
+                        ? `Gemini Sync: ${failedCount > 0 ? '⚠' : '✓'} ${statusParts.join(' ')}`
                         : 'Gemini Sync: ✓',
-                    5000
+                    failedCount > 0 ? 10000 : 5000
                 );
             } else {
                 this.notifier.notify('Gemini Sync: Cancelled.');
